@@ -19,9 +19,11 @@ FROM node:20-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY --from=builder /app/.next ./.next
+COPY --from=builder --chown=node:node /app/.next ./.next
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
+
+USER node
 
 EXPOSE 3000
 

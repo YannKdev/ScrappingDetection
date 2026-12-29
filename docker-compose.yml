@@ -30,7 +30,14 @@ services:
       - TLS_KEY=/etc/letsencrypt/live/bot-detection.demo-yann.ovh/privkey.pem
       - SESSION_SECRET=${SESSION_SECRET}
     volumes:
-      - /etc/letsencrypt:/etc/letsencrypt:ro
+      # Only this site's certificate (files in live/ are links to archive/)
+      - /etc/letsencrypt/live/bot-detection.demo-yann.ovh:/etc/letsencrypt/live/bot-detection.demo-yann.ovh:ro
+      - /etc/letsencrypt/archive/bot-detection.demo-yann.ovh:/etc/letsencrypt/archive/bot-detection.demo-yann.ovh:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE # read the root-only private key as a non-root user
     depends_on:
       - nextjs
       - redis
