@@ -256,13 +256,11 @@ function ResultsContent() {
       </div>
 
       {/* ── Declared config + Network fingerprint ────────────────────────── */}
-      <div className="row row-cols-1 row-cols-md-2 g-4 mb-4">
+      <div className="row row-cols-1 g-3 mb-4">
 
         {/* Declared config */}
         <div className="col">
-          <div className="card h-100">
-            <div className="card-header fw-semibold">Declared config · UA</div>
-            <div className="card-body">
+          <CollapsibleCard title="Declared config · UA">
               <div className="row row-cols-2 g-3 mb-3">
                 <div className="col">
                   <div className="text-muted small text-uppercase mb-1">Device</div>
@@ -286,15 +284,12 @@ function ResultsContent() {
               <code className="small text-break d-block text-muted">
                 {userAgent || '(absent)'}
               </code>
-            </div>
-          </div>
+          </CollapsibleCard>
         </div>
 
         {/* Network fingerprint */}
         <div className="col">
-          <div className="card h-100">
-            <div className="card-header fw-semibold">Network fingerprint</div>
-            <div className="card-body">
+          <CollapsibleCard title="Network fingerprint">
 
               {/* TLS / JA4 */}
               <div className="mb-3">
@@ -353,14 +348,13 @@ function ResultsContent() {
               <code className="small text-break text-muted d-block mt-1">
                 {http2Fingerprint || '—'}
               </code>
-            </div>
-          </div>
+          </CollapsibleCard>
         </div>
 
       </div>
 
       {/* ── Signal cards ─────────────────────────────────────────────────── */}
-      <div className="row row-cols-1 row-cols-md-2 g-4 mb-4">
+      <div className="row row-cols-1 g-3 mb-4">
         <div className="col"><SignalCard title="TLS / Network" signals={tlsSignals} /></div>
         <div className="col"><SignalCard title="UA Mismatch"   signals={tlsCoherenceSignals} /></div>
         <div className="col"><SignalCard title="Automation"    signals={automationSignals} /></div>
@@ -423,8 +417,25 @@ function ResultsContent() {
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
+function CollapsibleCard({ title, children }: { title: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="card">
+      <div
+        className="card-header fw-semibold d-flex justify-content-between align-items-center"
+        style={{ cursor: 'pointer' }}
+        onClick={() => setOpen(v => !v)}
+      >
+        {title}
+        <span className="text-muted small">{open ? '▴' : '▾'}</span>
+      </div>
+      {open && <div className="card-body">{children}</div>}
+    </div>
+  )
+}
+
 function SignalCard({ title, signals }: { title: string; signals: Signal[] }) {
-  const [open, setOpen] = useState(true)
+  const [open, setOpen] = useState(false)
   const applicable = signals
     .filter(s => !s.notApplicable)
     .sort((a, b) => (b.suspicious ? 1 : 0) - (a.suspicious ? 1 : 0))
