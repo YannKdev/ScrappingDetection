@@ -6,6 +6,7 @@ require (
 	github.com/redis/go-redis/v9 v9.18.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
+	golang.org/x/time v0.16.0
 )
 
 require (

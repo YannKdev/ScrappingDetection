@@ -65,6 +65,10 @@ func BuildServer(cfg *config.Config, store *session.Store) (*http.Server, net.Li
 			IdleConnTimeout:       90 * time.Second,
 			ForceAttemptHTTP2:     true,
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del("X-Powered-By")
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Error("upstream error", "err", err, "path", r.URL.Path)
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -92,8 +96,8 @@ func BuildServer(cfg *config.Config, store *session.Store) (*http.Server, net.Li
 	// Wrap in our fingerprinting listener (peeks ClientHello, computes JA4).
 	fpListener := tlsi.NewFingerprintListener(rawListener, tlsConfig)
 
-	// Build the middleware chain: fingerprint → session → reverse proxy.
-	handler := Handlers(rp, store, cfg.SessionSecret)
+	// Build the middleware chain: headers → rate limit → fingerprint → session → reverse proxy.
+	handler := securityHeaders(rateLimit(Handlers(rp, store, cfg.SessionSecret)))
 
 	// h2srv handles HTTP/2 connections via our custom TLSNextProto hook.
 	h2srv := &http2.Server{

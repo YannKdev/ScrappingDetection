@@ -21,7 +21,7 @@ services:
       context: ./GO_Interceptor
     restart: unless-stopped
     ports:
-      - "4443:4443"
+      - "127.0.0.1:4443:4443" # only reached through Nginx
     environment:
       - LISTEN_ADDR=:4443
       - UPSTREAM_URL=http://nextjs:3000

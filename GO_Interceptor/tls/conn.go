@@ -13,6 +13,7 @@ import (
 type peekConn struct {
 	net.Conn
 	reader io.Reader // io.MultiReader(buffered_peeked_bytes, real_conn)
+	remote net.Addr  // visitor address, taken from the PROXY header when there is one
 }
 
 // Read first drains the pre-read buffer, then falls through to the real connection.
@@ -20,11 +21,17 @@ func (c *peekConn) Read(b []byte) (int, error) {
 	return c.reader.Read(b)
 }
 
+// RemoteAddr returns the visitor address rather than the relay address.
+func (c *peekConn) RemoteAddr() net.Addr {
+	return c.remote
+}
+
 // newPeekConn constructs a peekConn that will replay peeked before reading from conn.
-func newPeekConn(conn net.Conn, peeked []byte) *peekConn {
+func newPeekConn(conn net.Conn, peeked []byte, remote net.Addr) *peekConn {
 	return &peekConn{
 		Conn:   conn,
 		reader: io.MultiReader(bytes.NewReader(peeked), conn),
+		remote: remote,
 	}
 }
 

@@ -36,7 +36,13 @@ func (l *FingerprintListener) Accept() (net.Conn, error) {
 	// Set a deadline for the peek phase to avoid hanging on slow/misbehaving clients.
 	rawConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
-	peekedBytes, err := peekTLSRecord(rawConn)
+	// Behind the relay, the visitor address comes from the PROXY header.
+	visitorAddr, stream, err := readProxyHeader(rawConn)
+	var peekedBytes []byte
+	if err == nil {
+		remoteAddr = visitorAddr.String()
+		peekedBytes, err = peekTLSRecord(stream)
+	}
 
 	// Clear the deadline regardless of parse outcome.
 	rawConn.SetReadDeadline(time.Time{})
@@ -65,7 +71,7 @@ func (l *FingerprintListener) Accept() (net.Conn, error) {
 	FingerprintStore.Store(remoteAddr, fp)
 
 	// Construct a peekConn so crypto/tls receives the complete unmodified byte stream.
-	peeked := newPeekConn(rawConn, peekedBytes)
+	peeked := newPeekConn(rawConn, peekedBytes, visitorAddr)
 
 	// Return the *tls.Conn directly. http.Server.Serve() requires an exact *tls.Conn
 	// via type assertion — any wrapper struct would break TLS setup.
@@ -84,7 +90,7 @@ func (l *FingerprintListener) Close() error {
 
 // peekTLSRecord reads a complete TLS record from conn without consuming it from the stream.
 // Returns the raw bytes of the record (header + payload).
-func peekTLSRecord(conn net.Conn) ([]byte, error) {
+func peekTLSRecord(conn io.Reader) ([]byte, error) {
 	// Read the 5-byte TLS record header.
 	header := make([]byte, 5)
 	if _, err := io.ReadFull(conn, header); err != nil {
