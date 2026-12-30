@@ -160,7 +160,7 @@ function ResultsContent() {
       <main className="container py-5">
         <div className="row justify-content-center">
           <div className="col-sm-8 col-md-5">
-            <div className="card">
+            <div className="card project-card">
               <div className="card-body text-center py-4">
                 <p className="fw-semibold text-warning mb-2">sessionStorage unavailable</p>
                 <p className="text-muted small mb-0">
@@ -201,15 +201,15 @@ function ResultsContent() {
   const headlessSignals     = signals.filter(s => s.layer === 'headless')
 
   const verdictConfig = {
-    human:   { label: 'Valid',   badgeCls: 'bg-success', borderCls: 'border-success', textCls: 'text-success',
+    human:   { label: 'Valid',   badgeCls: 'bg-success', textCls: 'text-success',
                 desc: 'No significant suspicious signals detected.' },
-    suspect: { label: 'Suspect', badgeCls: 'bg-warning', borderCls: 'border-warning', textCls: 'text-warning',
+    suspect: { label: 'Suspect', badgeCls: 'bg-warning', textCls: 'text-warning',
                 desc: 'Some ambiguous signals — monitoring recommended.' },
-    bot:     { label: 'Bot',     badgeCls: 'bg-danger',  borderCls: 'border-danger',  textCls: 'text-danger',
+    bot:     { label: 'Bot',     badgeCls: 'bg-danger',   textCls: 'text-danger',
                 desc: 'Strong signals of automated behavior detected.' },
-    pending: { label: 'Pending', badgeCls: 'bg-secondary', borderCls: 'border-secondary', textCls: 'text-secondary',
+    pending: { label: 'Pending', badgeCls: 'bg-secondary', textCls: 'text-secondary',
                 desc: 'JavaScript challenge not solved yet.' },
-    failed:  { label: 'Failed',  badgeCls: 'bg-warning', borderCls: 'border-warning', textCls: 'text-warning',
+    failed:  { label: 'Failed',  badgeCls: 'bg-warning', textCls: 'text-warning',
                 desc: 'JavaScript challenge not solved in time.' },
   }[verdict]
 
@@ -220,29 +220,27 @@ function ResultsContent() {
   return (
     <main className="container py-5">
 
-      {/* ── Navbar ────────────────────────────────────────────────────────── */}
-      <nav className="navbar navbar-dark bg-dark px-3 mb-4 rounded">
-        <span className="navbar-brand mb-0 h6">Bot Detection Engine</span>
-        <div className="d-flex align-items-center gap-3">
-          <span className="text-muted small font-monospace">
-            Session: {sessionId.slice(0, 8)}…
-          </span>
-          <button
-            onClick={handleUpdateBehavior}
-            disabled={updating}
-            className="btn btn-sm btn-outline-primary"
-          >
-            {updating
-              ? <><span className="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true" /> Updating…</>
-              : '↺ Update behavior'
-            }
-          </button>
-        </div>
-      </nav>
+      {/* ── Header ────────────────────────────────────────────────────────── */}
+      <div className="text-center mb-4">
+        <h1 className="fw-bold">Bot Detection Engine</h1>
+        <p className="text-muted">
+          Session: <span className="font-monospace">{sessionId.slice(0, 8)}…</span>
+        </p>
+        <button
+          onClick={handleUpdateBehavior}
+          disabled={updating}
+          className="btn btn-primary"
+        >
+          {updating
+            ? <><span className="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true" /> Updating…</>
+            : '↺ Update behavior'
+          }
+        </button>
+      </div>
 
       {/* ── Verdict + Score ──────────────────────────────────────────────── */}
-      <div className={`card mb-4 border-2 ${verdictConfig.borderCls}`}>
-        <div className="card-body">
+      <div className="card project-card mb-4">
+        <div className="card-body p-3">
           <div className="d-flex align-items-center gap-4">
             <div className="text-center" style={{ minWidth: '5rem' }}>
               <div className={`fs-3 fw-bold ${verdictConfig.textCls}`}>{score}</div>
@@ -369,27 +367,24 @@ function ResultsContent() {
       </div>
 
       {/* ── Technical details ────────────────────────────────────────────── */}
-      <details className="mb-4">
-        <summary className="card-header fw-semibold" style={{ listStyle: 'none', cursor: 'pointer' }}>
-          <div className="card">
-            <div className="card-header fw-semibold d-flex justify-content-between align-items-center">
-              Technical details
-              <span className="text-muted small">▾</span>
-            </div>
-          </div>
+      <details className="card project-card overflow-hidden mb-4">
+        <summary
+          className="card-header fw-semibold d-flex justify-content-between align-items-center"
+          style={{ cursor: 'pointer' }}
+        >
+          Technical details
+          <span className="text-muted small">▾</span>
         </summary>
-        <div className="card border-top-0" style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
-          <div className="card-body font-monospace small">
-            <TechRow label="IP"        value={clientIp} />
-            <TechRow label="Session"   value={sessionId} />
-            <TechRow label="Timestamp" value={new Date(result.timestamp).toISOString()} />
-          </div>
+        <div className="card-body p-3 font-monospace small">
+          <TechRow label="IP"        value={clientIp} />
+          <TechRow label="Session"   value={sessionId} />
+          <TechRow label="Timestamp" value={new Date(result.timestamp).toISOString()} />
         </div>
       </details>
 
       {/* ── No-JS test panel ─────────────────────────────────────────────── */}
-      <div className="card">
-        <div className="card-body">
+      <div className="card project-card">
+        <div className="card-body p-3">
           <div className="mb-2">
             <span className="badge bg-secondary me-2">GET</span>
             <span className="fw-semibold">/results_no_js — no-interaction test</span>
@@ -408,7 +403,7 @@ function ResultsContent() {
             href="/results_no_js"
             target="_blank"
             rel="noopener noreferrer"
-            className="btn btn-outline-secondary btn-sm"
+            className="btn btn-dark"
           >
             Open /results_no_js ↗
           </a>
@@ -424,7 +419,7 @@ function ResultsContent() {
 function CollapsibleCard({ title, children }: { title: string; children: React.ReactNode }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="card">
+    <div className="card project-card overflow-hidden">
       <div
         className="card-header fw-semibold d-flex justify-content-between align-items-center"
         style={{ cursor: 'pointer' }}
@@ -433,7 +428,7 @@ function CollapsibleCard({ title, children }: { title: string; children: React.R
         {title}
         <span className="text-muted small">{open ? '▴' : '▾'}</span>
       </div>
-      {open && <div className="card-body">{children}</div>}
+      {open && <div className="card-body p-3">{children}</div>}
     </div>
   )
 }
@@ -450,7 +445,7 @@ function SignalCard({ title, signals }: { title: string; signals: Signal[] }) {
   const countCls = suspicious > 0 ? 'text-danger' : total === 0 ? 'text-muted' : 'text-success'
 
   return (
-    <div className="card h-100">
+    <div className="card project-card overflow-hidden h-100">
       <div
         className="card-header d-flex justify-content-between align-items-center"
         style={{ cursor: 'pointer' }}
