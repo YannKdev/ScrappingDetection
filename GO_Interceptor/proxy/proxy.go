@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -119,13 +120,16 @@ func BuildServer(cfg *config.Config, store *session.Store) (*http.Server, net.Li
 				// Wrap the TLS conn so we can side-copy decrypted application bytes.
 				sc := &tlsi.H2SniffConn{Conn: c}
 
-				// Goroutine: wait until the buffer has enough bytes, then parse.
-				go func() {
-					captureH2Fingerprint(sc, remoteAddr)
-				}()
+				// The first request only reaches the handler once its SETTINGS and HEADERS
+				// frames have been read, so they are always in the buffer at that point.
+				var once sync.Once
+				capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					once.Do(func() { captureH2Fingerprint(sc, remoteAddr) })
+					h.ServeHTTP(w, r)
+				})
 
 				h2srv.ServeConn(sc, &http2.ServeConnOpts{
-					Handler:    h,
+					Handler:    capture,
 					BaseConfig: hs,
 				})
 			},
@@ -149,18 +153,9 @@ func BuildServer(cfg *config.Config, store *session.Store) (*http.Server, net.Li
 	return srv, fpListener, nil
 }
 
-// captureH2Fingerprint waits for the h2SniffConn buffer to fill, then parses
-// HTTP/2 SETTINGS and HEADERS frames to populate the stored ConnectionFingerprint.
+// captureH2Fingerprint parses the HTTP/2 SETTINGS and HEADERS frames copied by
+// H2SniffConn and adds them to the stored ConnectionFingerprint.
 func captureH2Fingerprint(sc *tlsi.H2SniffConn, remoteAddr string) {
-	// Wait until we have at least 200 bytes or until 80 ms has elapsed.
-	deadline := time.Now().Add(80 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if sc.Len() >= 200 || sc.Capped() {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-
 	val, ok := tlsi.FingerprintStore.Load(remoteAddr)
 	if !ok {
 		return
@@ -172,7 +167,4 @@ func captureH2Fingerprint(sc *tlsi.H2SniffConn, remoteAddr string) {
 		fp.HTTP2 = h2fp
 		fp.HeaderOrder = h2fp.HeaderOrder
 	}
-
-	// Signal that HeaderOrder is available (always, even if empty).
-	fp.MarkHeaderOrderReady()
 }

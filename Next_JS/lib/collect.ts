@@ -1,6 +1,5 @@
 'use client'
 // Client-side utilities for collecting lightweight fingerprint data.
-// Heavy collection (canvas, audio) runs in workers/fingerprint.worker.ts
 
 import type { NavigatorInfo, ScreenInfo, MouseStats, HeadlessInfo } from './types'
 
@@ -102,45 +101,10 @@ export function collectWebGL(): { vendor: string; renderer: string } {
   }
 }
 
-// ── Audio fingerprint ───────────────────────────────────────────────────────
-// Must run on the main thread — OfflineAudioContext is unavailable in Workers
-// on Firefox and Safari (security restriction on audio processing off-thread).
-
-export async function collectAudio(): Promise<string> {
-  try {
-    const ctx = new OfflineAudioContext(1, 44100, 44100)
-
-    const osc = ctx.createOscillator()
-    const comp = ctx.createDynamicsCompressor()
-    comp.threshold.value = -50
-    comp.knee.value = 40
-    comp.ratio.value = 12
-    comp.attack.value = 0
-    comp.release.value = 0.25
-
-    osc.connect(comp)
-    comp.connect(ctx.destination)
-    osc.start(0)
-    osc.stop(0.1)
-
-    const buffer = await ctx.startRendering()
-    const data = buffer.getChannelData(0)
-
-    let sum = 0
-    for (let i = 4500; i < Math.min(5000, data.length); i++) {
-      sum += Math.abs(data[i])
-    }
-
-    return sum.toFixed(10)
-  } catch {
-    return 'unavailable'
-  }
-}
-
 // ── Headless detection ────────────────────────────────────────────────────────
 
 // speechSynthesis.getVoices(): returns [] in headless (no OS audio subsystem).
-// We wait for the onvoiceschanged event with a 500 ms timeout.
+// We wait for the onvoiceschanged event with a 2 s timeout (Firefox can be slow).
 async function collectSpeechVoices(): Promise<number> {
   if (typeof window.speechSynthesis === 'undefined') return -1
   const immediate = window.speechSynthesis.getVoices()
@@ -148,26 +112,14 @@ async function collectSpeechVoices(): Promise<number> {
   return new Promise<number>(resolve => {
     const timer = setTimeout(() => {
       window.speechSynthesis.onvoiceschanged = null
-      resolve(0)
-    }, 500)
+      resolve(window.speechSynthesis.getVoices().length)
+    }, 2000)
     window.speechSynthesis.onvoiceschanged = () => {
       clearTimeout(timer)
       window.speechSynthesis.onvoiceschanged = null
       resolve(window.speechSynthesis.getVoices().length)
     }
   })
-}
-
-// enumerateDevices(): returns [] in headless (no camera/mic/speaker).
-// Even without permission, a real browser returns device kinds with an empty deviceId.
-async function collectMediaDevices(): Promise<number> {
-  if (!navigator.mediaDevices?.enumerateDevices) return -1
-  try {
-    const devices = await navigator.mediaDevices.enumerateDevices()
-    return devices.length
-  } catch {
-    return -1
-  }
 }
 
 // ── Stack trace artifact detection ──────────────────────────────────────────
@@ -386,17 +338,133 @@ function detectPatchedFunctions(): string[] {
     }
   } catch { /* ignore */ }
 
+  patched.push(...detectModifiedNatives())
+
   return [...new Set(patched)]  // deduplicate if method 1 + method 3 both found the same
 }
 
+// Behavioral checks: a Proxy or a wrapper can lie about its source code, but it
+// fails differently from a native function. Chromium only: error messages and
+// stack traces are different in Firefox and Safari.
+function detectModifiedNatives(): string[] {
+  if (!/Chrome\/\d/.test(navigator.userAgent)) return []
+  const found: string[] = []
+
+  const check = (owner: object | undefined, key: string) => {
+    if (!owner) return
+    try {
+      const desc = Object.getOwnPropertyDescriptor(owner, key)
+      const fn = desc?.get ?? desc?.value
+      if (typeof fn !== 'function') { found.push(`${key} (missing)`); return }
+      // Native getters and methods have no prototype
+      if (Object.prototype.hasOwnProperty.call(fn, 'prototype')) found.push(`${key} (prototype)`)
+      // An invalid call must fail directly, without going through a wrapper
+      try {
+        const res: unknown = fn.call(null)
+        if (res instanceof Promise) res.catch(() => {})
+      } catch (e) {
+        const stack = String((e as Error).stack).split('\n').slice(1, 3).join('\n')
+        if (/\[as apply\]|\bReflect\.|\bObject\.apply\b/.test(stack)) found.push(`${key} (stack)`)
+      }
+      // A function set as its own prototype gives a "cyclic" error, a Proxy does not
+      try {
+        Object.setPrototypeOf(fn, fn)
+        found.push(`${key} (proxy)`)
+      } catch (e) {
+        if (!/cyclic/i.test((e as Error).message)) found.push(`${key} (proxy)`)
+      }
+    } catch {
+      found.push(`${key} (error)`)
+    }
+  }
+
+  for (const key of ['webdriver', 'plugins', 'languages', 'hardwareConcurrency', 'userAgent', 'vendor']) {
+    check(Navigator.prototype, key)
+  }
+  check(window.WebGLRenderingContext?.prototype, 'getParameter')
+  check(HTMLCanvasElement.prototype, 'toDataURL')
+  check(HTMLMediaElement.prototype, 'canPlayType')
+  check(window.Permissions?.prototype, 'query')
+  check(HTMLIFrameElement.prototype, 'contentWindow')
+  check(Element.prototype, 'attachShadow')
+  check(Function.prototype, 'toString')
+  check(Screen.prototype, 'width')
+  return found
+}
+
+// ── Browser consistency checks ────────────────────────────────────────────────
+
+interface UADataBrand { brand: string; version: string }
+interface UAData {
+  brands?: UADataBrand[]
+  getHighEntropyValues?: (hints: string[]) => Promise<{ fullVersionList?: UADataBrand[] }>
+}
+
+// Chromium started with a custom --user-agent returns an empty version list.
+async function collectVersions(): Promise<Pick<HeadlessInfo, 'uaBrands' | 'emptyVersions'>> {
+  const data = (navigator as Navigator & { userAgentData?: UAData }).userAgentData
+  const uaBrands = (data?.brands ?? []).map(b => b.brand).join(', ')
+  if (!data?.getHighEntropyValues) return { uaBrands, emptyVersions: null }
+  try {
+    const { fullVersionList } = await data.getHighEntropyValues(['fullVersionList'])
+    return { uaBrands, emptyVersions: Array.isArray(fullVersionList) ? fullVersionList.length === 0 : null }
+  } catch {
+    return { uaBrands, emptyVersions: null }
+  }
+}
+
+// Stealth tools replace contentWindow on new srcdoc iframes to hide their changes.
+function detectTamperedIframe(): boolean | null {
+  const iframe = document.createElement('iframe')
+  try {
+    iframe.srcdoc = 'x'
+    iframe.style.display = 'none'
+    document.body.appendChild(iframe)
+    const win = iframe.contentWindow
+    if (!win) return null
+    return Object.getOwnPropertyDescriptor(iframe, 'contentWindow') !== undefined || win.self !== win
+  } catch {
+    return null
+  } finally {
+    iframe.remove()
+  }
+}
+
+function measureScrollbar(): number {
+  const box = document.createElement('div')
+  box.style.cssText = 'width:100px;height:100px;overflow:scroll;position:absolute;left:-9999px'
+  document.body.appendChild(box)
+  const width = box.offsetWidth - box.clientWidth
+  box.remove()
+  return width
+}
+
+// Reads back a plain square: any other color means that the canvas is altered.
+function detectCanvasNoise(): boolean | null {
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 64
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.fillStyle = 'rgb(120,60,200)'
+    ctx.fillRect(0, 0, 64, 64)
+    const { data } = ctx.getImageData(0, 0, 64, 64)
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] !== 120 || data[i + 1] !== 60 || data[i + 2] !== 200 || data[i + 3] !== 255) return true
+    }
+    return false
+  } catch {
+    return null
+  }
+}
+
 export async function collectHeadlessSignals(): Promise<HeadlessInfo> {
-  const [speechVoices, mediaDeviceCount] = await Promise.all([
-    collectSpeechVoices(),
-    collectMediaDevices(),
-  ])
   return {
-    speechVoices,
-    mediaDeviceCount,
+    ...await collectVersions(),
+    iframeTampered:       detectTamperedIframe(),
+    scrollbarWidth:       measureScrollbar(),
+    canvasNoise:          detectCanvasNoise(),
+    speechVoices:         await collectSpeechVoices(),
     patchedFunctions:     detectPatchedFunctions(),
     stackTraceArtifacts:  detectStackTraceArtifacts(),
   }

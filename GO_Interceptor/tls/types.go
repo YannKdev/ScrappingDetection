@@ -48,34 +48,18 @@ type ConnectionFingerprint struct {
 	HTTP2 *fingerprint.HTTP2Fingerprint
 
 	// HeaderOrder contains HTTP header names in wire order (HTTP/2 only).
-	// Populated asynchronously; wait on headerOrderReady before reading.
+	// Populated, like HTTP2, before the first request of the connection is handled.
 	HeaderOrder []string
-
-	// headerOrderReady is closed once HeaderOrder (and HTTP2) are populated.
-	// Always initialised by NewConnectionFingerprint.
-	headerOrderReady chan struct{}
 
 	CapturedAt time.Time
 }
 
-// NewConnectionFingerprint creates a ConnectionFingerprint with the ready channel initialised.
+// NewConnectionFingerprint creates a ConnectionFingerprint for the given address.
 func NewConnectionFingerprint(remoteAddr string) *ConnectionFingerprint {
 	return &ConnectionFingerprint{
-		RemoteAddr:       remoteAddr,
-		headerOrderReady: make(chan struct{}),
-		CapturedAt:       time.Now(),
+		RemoteAddr: remoteAddr,
+		CapturedAt: time.Now(),
 	}
-}
-
-// HeaderOrderReady returns the channel that is closed when HeaderOrder is available.
-// Safe to select on from any goroutine.
-func (fp *ConnectionFingerprint) HeaderOrderReady() <-chan struct{} {
-	return fp.headerOrderReady
-}
-
-// MarkHeaderOrderReady closes headerOrderReady. Must be called exactly once.
-func (fp *ConnectionFingerprint) MarkHeaderOrderReady() {
-	close(fp.headerOrderReady)
 }
 
 // TLSFingerprintJSON returns a JSON string of the key TLS parameters.

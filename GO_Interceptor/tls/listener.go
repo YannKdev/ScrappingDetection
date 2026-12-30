@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"scrappingdetection/go-interceptor/fingerprint"
@@ -15,22 +16,70 @@ import (
 type FingerprintListener struct {
 	inner   net.Listener
 	tlsConf *tls.Config
+
+	conns     chan net.Conn // connections whose ClientHello has been read
+	errs      chan error    // errors returned by inner.Accept
+	done      chan struct{} // closed by Close
+	closeOnce sync.Once
 }
 
 // NewFingerprintListener creates a FingerprintListener wrapping inner with the given TLS config.
 func NewFingerprintListener(inner net.Listener, tlsConf *tls.Config) *FingerprintListener {
-	return &FingerprintListener{inner: inner, tlsConf: tlsConf}
+	l := &FingerprintListener{
+		inner:   inner,
+		tlsConf: tlsConf,
+		conns:   make(chan net.Conn),
+		errs:    make(chan error),
+		done:    make(chan struct{}),
+	}
+	go l.acceptLoop()
+	return l
 }
 
-// Accept accepts a raw TCP connection, peeks at the TLS ClientHello to extract
-// the JA4 fingerprint, stores it in FingerprintStore, then returns a tls.Conn
-// wrapping a peekConn that replays the peeked bytes so crypto/tls sees the full stream.
+// Accept returns the next connection whose ClientHello has been read.
 func (l *FingerprintListener) Accept() (net.Conn, error) {
-	rawConn, err := l.inner.Accept()
-	if err != nil {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case err := <-l.errs:
 		return nil, err
+	case <-l.done:
+		return nil, net.ErrClosed
 	}
+}
 
+// acceptLoop gives each raw connection its own goroutine, so that a client that
+// connects and stays silent does not delay the others.
+func (l *FingerprintListener) acceptLoop() {
+	for {
+		rawConn, err := l.inner.Accept()
+		if err != nil {
+			select {
+			case l.errs <- err:
+				continue
+			case <-l.done:
+				return
+			}
+		}
+		go func() {
+			conn := l.prepare(rawConn)
+			if conn == nil {
+				return
+			}
+			select {
+			case l.conns <- conn:
+			case <-l.done:
+				FingerprintStore.Delete(conn.RemoteAddr().String())
+				rawConn.Close()
+			}
+		}()
+	}
+}
+
+// prepare peeks at the TLS ClientHello to extract the JA4 fingerprint, stores it in
+// FingerprintStore, then returns a tls.Conn wrapping a peekConn that replays the peeked
+// bytes so crypto/tls sees the full stream. It returns nil if no ClientHello was read.
+func (l *FingerprintListener) prepare(rawConn net.Conn) net.Conn {
 	remoteAddr := rawConn.RemoteAddr().String()
 
 	// Set a deadline for the peek phase to avoid hanging on slow/misbehaving clients.
@@ -49,10 +98,8 @@ func (l *FingerprintListener) Accept() (net.Conn, error) {
 
 	if err != nil {
 		slog.Warn("TLS peek failed", "remote", remoteAddr, "err", err)
-		// Still serve the connection: wrap without fingerprint info.
 		rawConn.Close()
-		// Accept the next one instead of returning broken conn.
-		return l.Accept()
+		return nil
 	}
 
 	// Parse ClientHello and compute JA4.
@@ -75,7 +122,7 @@ func (l *FingerprintListener) Accept() (net.Conn, error) {
 
 	// Return the *tls.Conn directly. http.Server.Serve() requires an exact *tls.Conn
 	// via type assertion — any wrapper struct would break TLS setup.
-	return tls.Server(peeked, l.tlsConf), nil
+	return tls.Server(peeked, l.tlsConf)
 }
 
 // Addr returns the listener's network address.
@@ -85,6 +132,7 @@ func (l *FingerprintListener) Addr() net.Addr {
 
 // Close closes the underlying listener.
 func (l *FingerprintListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
 	return l.inner.Close()
 }
 

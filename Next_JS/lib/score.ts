@@ -3,6 +3,8 @@
 // evaluateGet() handles GET requests where only HTTP headers are available (no JS payload).
 
 import type { FingerprintPayload, Signal, AnalysisResult } from './types'
+import type { ChallengeStatus } from './challenge'
+import type { JsState } from './redis'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -11,6 +13,11 @@ const VIRTUAL_RENDERERS = ['swiftshader', 'llvmpipe', 'mesa', 'softpipe', 'vmwar
 function isVirtualRenderer(renderer: string): boolean {
   const r = renderer.toLowerCase()
   return VIRTUAL_RENDERERS.some(v => r.includes(v))
+}
+
+// GPU names that only exist on macOS or Linux
+function isNonWindowsRenderer(renderer: string): boolean {
+  return !renderer.startsWith('ANGLE') && /OpenGL Engine|Metal|Mesa/i.test(renderer)
 }
 
 function uaOS(ua: string): 'windows' | 'mac' | 'linux' | 'android' | 'ios' | 'unknown' {
@@ -178,41 +185,6 @@ function computeHeaderProfilePenalty(
   }
 }
 
-// ── JA4 Part A parser ─────────────────────────────────────────────────────────
-// JA4 format: {transport}{version}{sni}{ciphers:02d}{exts:02d}{alpn}_{B}_{C}
-// Example:     t           13       d    15           16         h2
-interface JA4PartA {
-  version: string    // "13"=TLS1.3, "12"=TLS1.2
-  sni:     'i' | 'd' // 'i'=IP (no SNI), 'd'=domain
-  ciphers: number
-  exts:    number
-  alpn:    string    // "h2", "h1", "00"=none
-}
-
-function parseJA4PartA(ja4: string): JA4PartA | null {
-  const m = ja4.match(/^[tq](\d{2})([di])(\d{2})(\d{2})(.{2})_/)
-  if (!m) return null
-  return {
-    version: m[1],
-    sni:     m[2] as 'i' | 'd',
-    ciphers: parseInt(m[3]),
-    exts:    parseInt(m[4]),
-    alpn:    m[5],
-  }
-}
-
-// JA4 Part A theoretical consistency rules:
-// - version "12" (TLS 1.2 max) + browser UA → suspicious (browsers enforce TLS 1.3)
-// - alpn "00" (no ALPN)        → suspicious (any modern HTTP client should negotiate h2/http1.1)
-// - ciphers ≤ 4                → suspicious universally (degenerate TLS stack)
-// - ciphers 5-9 + browser UA   → suspicious (browsers have 15-20, only fires when JA4 not in DB)
-// - exts   < 6  + browser UA   → suspicious (browsers have 8-16,  only fires when JA4 not in DB)
-function ja4Anomalies(ja4: string, ua: string): { lowVersion: boolean } {
-  const p = parseJA4PartA(ja4)
-  if (!p) return { lowVersion: false }
-  return { lowVersion: p.version === '12' && isLikelyBrowserUA(ua) }
-}
-
 // JA4 DB App cross-check (3 cases):
 // 1. JA4 DB → script/tool, UA → browser       : bot masking as browser
 // 2. JA4 DB → browser,       UA → non-browser  : browser fingerprint replayed by script
@@ -224,9 +196,11 @@ function ja4AppVsUA(ja4App: string, ua: string): boolean {
 
   const appIsScript  = /python|golang|curl|wget|java|node|ruby|postman|insomnia/.test(app)
   const appIsChrome  = /\bchrome\b|\bchromium\b/.test(app) && !/firefox|safari/.test(app)
-  const appIsFirefox = /\bfirefox\b/.test(app)
+  const appIsFirefox = /\bfirefox\b/.test(app) && !/chrome|chromium/.test(app)
+  // Cipher set shared by Chromium and recent Firefox: rules out any other browser
+  const appIsShared  = /\bfirefox\b/.test(app) && /chrome|chromium/.test(app)
   const appIsSafari  = /\bsafari\b/.test(app) && !/chrome|chromium/.test(app)
-  const appIsBrowser = appIsChrome || appIsFirefox || appIsSafari
+  const appIsBrowser = appIsChrome || appIsFirefox || appIsShared || appIsSafari
 
   const uaIsBrowser   = ua !== '' && isLikelyBrowserUA(ua)
   // uaIsChromium: matches all Chromium-based browsers (Chrome, Edge, Brave, Opera — all carry Chrome/NNN)
@@ -239,6 +213,7 @@ function ja4AppVsUA(ja4App: string, ua: string): boolean {
   if (appIsChrome  && uaIsBrowser  && !uaIsChromium)   return true  // case 3 : Chromium JA4 ≠ browser UA
   if (appIsFirefox && uaIsBrowser  && !uaIsFirefox) return true  // case 3 : Firefox JA4 ≠ browser UA
   if (appIsSafari  && uaIsBrowser  && !uaIsSafari)  return true  // case 3 : Safari JA4 ≠ browser UA
+  if (appIsShared  && uaIsBrowser  && !uaIsChromium && !uaIsFirefox) return true  // case 3 : shared JA4 ≠ browser UA
   return false
 }
 
@@ -273,12 +248,8 @@ function tlsCoherenceSignals(tlsRaw: TLSRaw | null, ua: string): Signal[] {
   const na = tlsRaw === null  // Go proxy absent — all N/A
   const cs  = tlsRaw?.cipher_suites        ?? []
   const grp = tlsRaw?.supported_groups     ?? []
-  const sa  = tlsRaw?.signature_algorithms ?? []
-  const ext = tlsRaw?.extensions           ?? []
 
-  const uaIsChromium = /chrome\/\d/i.test(ua)
-  const uaIsFirefox  = /firefox\/\d/i.test(ua)
-  const uaIsBrowser  = isLikelyBrowserUA(ua)
+  const uaIsFirefox = /firefox\/\d/i.test(ua)
 
   return [
     {
@@ -290,36 +261,6 @@ function tlsCoherenceSignals(tlsRaw: TLSRaw | null, ua: string): Signal[] {
       notApplicable: na || !uaIsFirefox,
       weight: 70,
       explanation: 'Firefox does not implement GREASE (RFC 8701). Chrome/Chromium inserts random GREASE values in cipher suites and groups to prevent TLS ossification.\n\nPresence of GREASE with a Firefox UA is a logical impossibility — it is a Chromium stack declaring itself as Firefox.',
-    },
-    {
-      id: 'tls_ffdhe_absent_firefox',
-      label: 'FFDHE absent — UA Firefox',
-      layer: 'tls_coherence',
-      value: na ? 'N/A' : grp.some(g => g === 0x0100 || g === 0x0101) ? 'FFDHE present' : 'FFDHE absent',
-      suspicious: !na && !grp.some(g => g === 0x0100 || g === 0x0101) && uaIsFirefox,
-      notApplicable: na || !uaIsFirefox,
-      weight: 50,
-      explanation: 'Firefox ≥ 76 always includes finite-field Diffie-Hellman groups (ffdhe2048 = 0x0100, ffdhe3072 = 0x0101) in its supported_groups.\n\nChrome and Safari never implement FFDHE. A Firefox UA without these groups reveals a non-Firefox TLS stack.',
-    },
-    {
-      id: 'tls_ffdhe_vs_chrome',
-      label: 'FFDHE present — UA Chrome',
-      layer: 'tls_coherence',
-      value: na ? 'N/A' : grp.some(g => g === 0x0100 || g === 0x0101) ? 'FFDHE present' : 'Absent (normal)',
-      suspicious: !na && grp.some(g => g === 0x0100 || g === 0x0101) && uaIsChromium,
-      notApplicable: na || !uaIsChromium,
-      weight: 60,
-      explanation: 'Chrome/Chromium has never included FFDHE (Finite Field Diffie-Hellman) groups in its supported_groups.\n\nThese groups (ffdhe2048, ffdhe3072) are exclusive to Firefox. Their presence with a Chromium UA is a logical impossibility.',
-    },
-    {
-      id: 'tls_p521_groups_chrome',
-      label: 'P-521 groups — UA Chrome',
-      layer: 'tls_coherence',
-      value: na ? 'N/A' : grp.includes(0x0019) ? 'P-521 present' : 'Absent (normal)',
-      suspicious: !na && grp.includes(0x0019) && uaIsChromium,
-      notApplicable: na || !uaIsChromium,
-      weight: 50,
-      explanation: 'Chrome removed the P-521 curve (secp521r1, 0x0019) from its supported_groups many years ago.\n\nFirefox and Safari still include P-521. Its presence with a Chrome/Chromium UA reveals a non-Chromium TLS stack (Firefox or a third-party library mimicking Firefox).',
     },
   ]
 }
@@ -396,19 +337,18 @@ function h2BrowserVsUA(h2Browser: string, ua: string): boolean {
 interface TLSContext {
   ja4:              string
   http2:            string
-  tlsChanged:       boolean
   redisScore:       number
   httpUserAgent:    string   // User-Agent header received by the server
   ja4App:           string   // X-JA4-App: best available prediction (L1 > L2 > L3)
   ja4AppL1:         string   // X-JA4-App-L1: Level 1 exact DB match
   ja4AppL2:         string   // X-JA4-App-L2: Level 2 Part-B cipher family
   ja4AppL3:         string   // X-JA4-App-L3: Level 3 Part-A structural heuristic
-  ja4IsThreat:      boolean  // X-JA4-Is-Threat: known malware/C2 fingerprint
   headerProfile:    string   // X-Header-Profile: comma-separated present browser-hint headers
   secChUaRaw:       string   // X-Sec-Ch-Ua-Raw: raw Sec-Ch-Ua value for version check
   secChUaPlatform:  string   // X-Sec-Ch-Ua-Platform: raw platform value, e.g. "Windows"
   secChUaMobile:    string   // X-Sec-Ch-Ua-Mobile: raw mobile flag, e.g. ?0 or ?1
   tlsFingerprint:   string   // X-TLS-Fingerprint: raw JSON from Go proxy (groups, ciphers, exts…)
+  challenge:        ChallengeStatus | null  // result of the JavaScript challenge, null = not configured
 }
 
 export function evaluate(
@@ -429,11 +369,17 @@ export function evaluate(
     uaOSHint !== platOSHint &&
     !(uaOSHint === 'android' && platOSHint === 'linux')
 
-  const ja4Anom    = tls.ja4 ? ja4Anomalies(tls.ja4, httpUA) : { lowVersion: false, noAlpn: false, fewCiphers: false, suspiciousCiphers: false, fewExts: false }
   const headerPen  = computeHeaderProfilePenalty(tls.headerProfile, httpUA, tls.secChUaRaw, tls.secChUaPlatform, tls.secChUaMobile)
   const h2Settings  = tls.http2 ? parseH2Fingerprint(tls.http2) : null
   const h2BrowserId = h2Settings ? detectH2Browser(h2Settings) : 'unknown'
   const h2Mismatch  = h2Settings ? h2BrowserVsUA(h2BrowserId, httpUA) : false
+
+  // Fields can be missing in a payload saved by an older version of the page
+  const hl: Partial<FingerprintPayload['headless']> = payload.headless
+  const scr           = payload.screenInfo
+  const headlessName  = /headless/i.test([httpUA, nav.userAgent, tls.secChUaRaw, hl.uaBrands ?? ''].join(' '))
+  const winChromium   = uaOSHint === 'windows' && /Chrome\/\d/.test(httpUA)
+  const impossibleGpu = winChromium && isNonWindowsRenderer(payload.webglRenderer)
 
   const signals: Signal[] = [
 
@@ -445,8 +391,18 @@ export function evaluate(
       layer: 'automation',
       value: nav.webdriver ? 'Detected' : 'Not detected',
       suspicious: nav.webdriver,
-      weight: 40,
+      weight: 60,
       explanation: 'navigator.webdriver is a standard W3C WebDriver property. Browsers set it to true when controlled by Selenium, Playwright, or Puppeteer.\n\nMost sophisticated bots hide it via CDP (Object.defineProperty), but residual traces persist — notably $cdc_* properties on document.',
+    },
+    {
+      id: 'js_challenge',
+      label: 'JavaScript challenge',
+      layer: 'automation',
+      value: tls.challenge ?? 'Not configured',
+      suspicious: tls.challenge !== null && tls.challenge !== 'passed',
+      notApplicable: tls.challenge === null,
+      weight: 60,
+      explanation: 'The server sends a signed token and the browser must solve a small SHA-256 calculation, which takes a fraction of a second.\n\nEach token works once and expires after 5 minutes. A script that sends fake data without running the page fails this test.',
     },
     {
       id: 'automation_vars',
@@ -468,24 +424,6 @@ export function evaluate(
       notApplicable: payload.untrustedClick < 0,
       weight: 60,
       explanation: 'Every real user event carries event.isTrusted = true (set by the browser itself).\n\nA click generated by script (element.click(), driver.execute_script, CDP Input.dispatchMouseEvent) has isTrusted = false — even if navigator.webdriver was hidden.\n\nBypassable only via Selenium ActionChains or OS-level simulation (PyAutoGUI, xdotool).',
-    },
-    {
-      id: 'canvas',
-      label: 'Canvas fingerprint',
-      layer: 'fingerprint',
-      value: payload.canvasHash === 'unavailable' ? 'Blocked' : payload.canvasHash.slice(0, 12) + '…',
-      suspicious: payload.canvasHash === 'unavailable',
-      weight: 10,
-      explanation: 'Each GPU/driver/OS renders 2D text and shapes slightly differently (anti-aliasing, subpixel rendering). The resulting hash stably identifies the graphics environment.\n\n\'Blocked\' indicates the Canvas API is disabled: Tor Browser, CanvasBlocker extension, or Firefox with privacy.resistFingerprinting=true.',
-    },
-    {
-      id: 'audio',
-      label: 'Audio fingerprint',
-      layer: 'fingerprint',
-      value: payload.audioHash === 'unavailable' ? 'Blocked' : payload.audioHash.slice(0, 10) + '…',
-      suspicious: payload.audioHash === 'unavailable',
-      weight: 5,
-      explanation: 'The OfflineAudioContext applies digital audio processing (oscillator + dynamic compressor). Differences in floating-point arithmetic precision across CPUs and audio drivers produce unique results per environment.\n\n\'Blocked\' may indicate Firefox resist.fingerprinting, an extension (Privacy Badger, uBlock strict mode), or a hardened browser.',
     },
     {
       id: 'webgl_renderer',
@@ -518,15 +456,6 @@ export function evaluate(
 
     // ── Behavior layer ─────────────────────────────────────────────────────
 
-    {
-      id: 'honeypot',
-      label: 'Honeypot field',
-      layer: 'behavior',
-      value: payload.honeypot ? 'Filled!' : 'Empty',
-      suspicious: payload.honeypot !== '',
-      weight: 100,
-      explanation: 'Invisible form field positioned off-screen (left: -9999px, opacity: 0). Real users never see or fill it.\n\nBots that automate form filling will systematically fill it. Weight 100: a single detection is enough to definitively classify the request as a bot.',
-    },
     {
       id: 'mouse_moves',
       label: 'Mouse movement',
@@ -584,29 +513,11 @@ export function evaluate(
       explanation: 'TLS fingerprint captured in the ClientHello before the handshake by the Go proxy.\n\nFormat: t{version}{sni}{ciphers:02}{exts:02}{alpn}_{hash_ciphers}_{hash_exts}\nEx: t13d1516h2_8daaf6152771_xxx = TLS 1.3, SNI domain, 15 ciphers, 16 extensions, HTTP/2.\n\nEach TLS stack (Chrome, Firefox, Python-requests, curl) has a distinct and stable fingerprint.',
     },
     {
-      id: 'tls_mismatch',
-      label: 'TLS cross-session consistency',
-      layer: 'tls',
-      value: tls.tlsChanged ? 'Inconsistency detected' : 'Consistent',
-      suspicious: tls.tlsChanged,
-      weight: 10,
-      explanation: 'The cipher suite hash (JA4 Part B) is stored on the first connection.\n\nA different Part B for the same session indicates: a TLS proxy intercepting connections, a cookie shared between different machines, or replay of a stolen cookie.\n\nNote: Parts A and C can legitimately vary (ALPN, extension order depending on resources).',
-    },
-    {
-      id: 'ja4_known_threat',
-      label: 'JA4: malicious tool',
-      layer: 'tls',
-      value: tls.ja4IsThreat ? `${tls.ja4App} (C2/malware)` : 'Not detected',
-      suspicious: tls.ja4IsThreat,
-      weight: 90,
-      explanation: 'Certain JA4s are listed in the FoxIO database as malware signatures: Cobalt Strike beacons, IcedID, Pikabot, QakBot, Lumma Stealer, Sliver, Metasploit.\n\nThese tools implement their own TLS stack with characteristic configurations, difficult to spoof without modifying the binary.',
-    },
-    {
       id: 'ja4_known_script',
       label: 'JA4: script library',
       layer: 'tls',
       value: tls.ja4App || 'Unknown',
-      suspicious: !tls.ja4IsThreat && tls.ja4App !== '' && /python|golang|curl|wget|java|node|ruby/.test(tls.ja4App.toLowerCase()),
+      suspicious: tls.ja4App !== '' && /python|golang|curl|wget|java|node|ruby/.test(tls.ja4App.toLowerCase()),
       weight: 35,
       explanation: 'The JA4 database identifies HTTP libraries from their TLS fingerprint: python-requests, Go net/http, curl, wget, Java HttpClient, Node.js, Ruby Net::HTTP.\n\nEach library has different cipher suites and TLS extensions from a browser. A JA4 identified as a script/tool with a browser UA is a strong bot signal.',
     },
@@ -618,15 +529,6 @@ export function evaluate(
       suspicious: ja4AppVsUA(tls.ja4App, httpUA),
       weight: 40,
       explanation: 'The JA4 database identifies software from its TLS fingerprint. If this identification does not match the declared User-Agent (JA4 = Python but UA = Chrome, JA4 = Chrome but UA = Firefox), there is forgery.\n\nThis is one of the hardest signals to bypass: changing the UA does not modify the underlying TLS stack.',
-    },
-    {
-      id: 'ja4_tls_version',
-      label: 'Version TLS vs UA',
-      layer: 'tls',
-      value: tls.ja4 ? `TLS 1.${parseJA4PartA(tls.ja4)?.version === '13' ? 3 : parseJA4PartA(tls.ja4)?.version === '12' ? 2 : '?'}` : 'N/A',
-      suspicious: ja4Anom.lowVersion,
-      weight: 15,
-      explanation: 'TLS 1.3 has been mandatory since Chrome 84 (2020) and Firefox 74 (2020).\n\nA client claiming to be a modern browser but only using TLS 1.2 is using a third-party TLS library: Python-requests, curl, pre-JDK11 Java, or an embedded library.',
     },
     {
       id: 'h2_settings_vs_ua',
@@ -646,6 +548,75 @@ export function evaluate(
     // ── Headless layer ─────────────────────────────────────────────────────
 
     {
+      id: 'headless_name',
+      label: 'Headless browser name',
+      layer: 'headless',
+      value: headlessName ? 'Detected' : 'Not detected',
+      suspicious: headlessName,
+      weight: 60,
+      explanation: 'Headless Chrome announces itself as "HeadlessChrome" in the User-Agent or in the Client Hints, unless the tool changes it.',
+    },
+    {
+      id: 'empty_versions',
+      label: 'Browser version list',
+      layer: 'headless',
+      value: hl.emptyVersions == null ? 'API absent' : hl.emptyVersions ? 'Empty' : 'Present',
+      suspicious: hl.emptyVersions === true,
+      notApplicable: hl.emptyVersions == null,
+      weight: 50,
+      explanation: 'Chromium gives its full version through navigator.userAgentData. The list is empty when the browser was started with a custom User-Agent, a common way to hide the word "Headless".',
+    },
+    {
+      id: 'impossible_gpu',
+      label: 'GPU name vs system',
+      layer: 'fingerprint',
+      value: impossibleGpu ? `Impossible on Windows: ${payload.webglRenderer}` : 'Consistent',
+      suspicious: impossibleGpu,
+      notApplicable: !winChromium,
+      weight: 50,
+      explanation: 'On Windows, Chromium names the GPU through ANGLE (Direct3D). A macOS or Linux name such as "Intel Iris OpenGL Engine" is a fake value written by a stealth tool.',
+    },
+    {
+      id: 'iframe_tampered',
+      label: 'Iframe integrity',
+      layer: 'headless',
+      value: hl.iframeTampered == null ? 'Not measured' : hl.iframeTampered ? 'Modified' : 'Intact',
+      suspicious: hl.iframeTampered === true,
+      notApplicable: hl.iframeTampered == null,
+      weight: 45,
+      explanation: 'A new iframe gives access to clean browser functions. Stealth tools replace its contentWindow property to hide their changes.',
+    },
+    {
+      id: 'headless_screen',
+      label: 'Default headless screen',
+      layer: 'headless',
+      value: `${scr.width}x${scr.height}`,
+      suspicious: [scr.width, scr.availWidth].every(w => w === 800) && [scr.height, scr.availHeight].every(h => h === 600),
+      weight: 30,
+      explanation: 'Headless Chrome uses an 800x600 screen by default, with no taskbar. Current computers have larger screens.',
+    },
+    {
+      id: 'no_scrollbar',
+      label: 'Scrollbar width',
+      layer: 'headless',
+      value: (hl.scrollbarWidth ?? -1) < 0 ? 'Not measured' : `${hl.scrollbarWidth} px`,
+      suspicious: winChromium && hl.scrollbarWidth === 0,
+      notApplicable: !winChromium || (hl.scrollbarWidth ?? -1) < 0,
+      weight: 20,
+      explanation: 'On Windows, scrollbars take up space in the page (about 15 px). Headless Chrome hides them, so their width is 0.',
+    },
+    {
+      id: 'canvas_noise',
+      label: 'Canvas read-back',
+      layer: 'fingerprint',
+      value: hl.canvasNoise == null ? 'Not measured' : hl.canvasNoise ? 'Altered' : 'Exact',
+      suspicious: hl.canvasNoise === true,
+      notApplicable: hl.canvasNoise == null,
+      // Very low weight: Brave and Firefox privacy settings also alter the canvas
+      weight: 5,
+      explanation: 'A plain square is drawn, then read back. Different colors mean that a tool adds noise to change the fingerprint. Some privacy browsers do this too, so the weight is low.',
+    },
+    {
       id: 'headless_speech',
       label: 'Speech synthesis voices',
       layer: 'headless',
@@ -654,19 +625,9 @@ export function evaluate(
            : `${payload.headless.speechVoices} voice(s)`,
       suspicious: payload.headless.speechVoices <= 0 && uaOSHint !== 'android' && uaOSHint !== 'ios',
       notApplicable: uaOSHint === 'android' || uaOSHint === 'ios',
-      weight: 30,
+      // Firefox may load its voices late or hide them (privacy settings)
+      weight: /firefox\/\d/i.test(httpUA) ? 5 : 30,
       explanation: 'speechSynthesis.getVoices() returns the TTS voices installed on the OS.\n\nA headless browser without an audio subsystem returns 0 voices. Real Chrome on Windows typically has 20–40 (David, Zira, Hazel...). This API cannot be faked without a properly configured OS audio stack.\n\nOn a real PC browser, speechSynthesis is always defined — its absence (API absent) is itself a strong headless indicator.\n\nNot applicable on mobile (Android/iOS): mobile browsers often return 0 voices without being headless.',
-    },
-    {
-      id: 'headless_media_devices',
-      label: 'Media devices',
-      layer: 'headless',
-      value: payload.headless.mediaDeviceCount < 0 ? 'API absent'
-           : `${payload.headless.mediaDeviceCount} device(s)`,
-      suspicious: payload.headless.mediaDeviceCount === 0,
-      notApplicable: payload.headless.mediaDeviceCount < 0,
-      weight: 25,
-      explanation: 'navigator.mediaDevices.enumerateDevices() lists audio/video devices.\n\nEven without permission, a real browser returns the device types (audioinput, audiooutput, videoinput) with an empty deviceId. A headless without a media subsystem returns [] — strong signal of a virtualized environment.',
     },
     {
       id: 'headless_native_patch',
@@ -742,7 +703,6 @@ function isBotUA(ua: string): boolean {
 export interface HeadersContext {
   ja4:             string
   http2:           string
-  tlsChanged:      boolean
   redisScore:      number
   userAgent:       string
   acceptLanguage:  string
@@ -751,12 +711,12 @@ export interface HeadersContext {
   ja4AppL1:        string   // X-JA4-App-L1: Level 1 exact DB match
   ja4AppL2:        string   // X-JA4-App-L2: Level 2 Part-B cipher family
   ja4AppL3:        string   // X-JA4-App-L3: Level 3 Part-A structural heuristic
-  ja4IsThreat:     boolean  // X-JA4-Is-Threat header from Go proxy
   headerProfile:   string   // X-Header-Profile: comma-separated present browser-hint headers
   secChUaRaw:      string   // X-Sec-Ch-Ua-Raw: raw Sec-Ch-Ua value for version check
   secChUaPlatform: string   // X-Sec-Ch-Ua-Platform: raw platform value, e.g. "Windows"
   secChUaMobile:   string   // X-Sec-Ch-Ua-Mobile: raw mobile flag, e.g. ?0 or ?1
   tlsFingerprint:  string   // X-TLS-Fingerprint: raw JSON from Go proxy
+  jsState:         JsState  // JavaScript challenge: passed, pending (under 5 s) or failed
 }
 
 export function evaluateGet(
@@ -765,11 +725,12 @@ export function evaluateGet(
   clientIp: string,
 ): AnalysisResult {
   const ua        = ctx.userAgent
-  const ja4Anom   = ctx.ja4 ? ja4Anomalies(ctx.ja4, ua) : { lowVersion: false, noAlpn: false, fewCiphers: false, suspiciousCiphers: false, fewExts: false }
   const headerPen = computeHeaderProfilePenalty(ctx.headerProfile, ua, ctx.secChUaRaw, ctx.secChUaPlatform, ctx.secChUaMobile)
   const h2Settings  = ctx.http2 ? parseH2Fingerprint(ctx.http2) : null
   const h2BrowserId = h2Settings ? detectH2Browser(h2Settings) : 'unknown'
   const h2Mismatch  = h2Settings ? h2BrowserVsUA(h2BrowserId, ua) : false
+
+  const headlessName = /headless/i.test(`${ua} ${ctx.secChUaRaw}`)
 
   const signals: Signal[] = [
 
@@ -786,29 +747,11 @@ export function evaluateGet(
       explanation: 'TLS fingerprint captured in the ClientHello before the handshake by the Go proxy.\n\nFormat: t{version}{sni}{ciphers:02}{exts:02}{alpn}_{hash_ciphers}_{hash_exts}\nEx: t13d1516h2_8daaf6152771_xxx = TLS 1.3, SNI domain, 15 ciphers, 16 extensions, HTTP/2.\n\nEach TLS stack (Chrome, Firefox, Python-requests, curl) has a distinct and stable fingerprint.',
     },
     {
-      id: 'tls_mismatch',
-      label: 'TLS cross-session consistency',
-      layer: 'tls',
-      value: ctx.tlsChanged ? 'Inconsistency detected' : 'Consistent',
-      suspicious: ctx.tlsChanged,
-      weight: 10,
-      explanation: 'The cipher suite hash (JA4 Part B) is stored on the first connection.\n\nA different Part B for the same session indicates: a TLS proxy intercepting connections, a cookie shared between different machines, or replay of a stolen cookie.',
-    },
-    {
-      id: 'ja4_known_threat',
-      label: 'JA4: malicious tool',
-      layer: 'tls',
-      value: ctx.ja4IsThreat ? `${ctx.ja4App} (C2/malware)` : 'Not detected',
-      suspicious: ctx.ja4IsThreat,
-      weight: 90,
-      explanation: 'Certain JA4s are listed in the FoxIO database as malware signatures: Cobalt Strike beacons, IcedID, Pikabot, QakBot, Lumma Stealer, Sliver, Metasploit.\n\nThese tools implement their own TLS stack with characteristic configurations, difficult to spoof without modifying the binary.',
-    },
-    {
       id: 'ja4_known_script',
       label: 'JA4: script library',
       layer: 'tls',
       value: ctx.ja4App || 'Unknown',
-      suspicious: !ctx.ja4IsThreat && ctx.ja4App !== '' && /python|golang|curl|wget|java|node|ruby/.test(ctx.ja4App.toLowerCase()),
+      suspicious: ctx.ja4App !== '' && /python|golang|curl|wget|java|node|ruby/.test(ctx.ja4App.toLowerCase()),
       weight: 35,
       explanation: 'The JA4 database identifies HTTP libraries from their TLS fingerprint: python-requests, Go net/http, curl, wget, Java HttpClient, Node.js, Ruby Net::HTTP.\n\nEach library has different cipher suites and TLS extensions from a browser. A JA4 identified as a script/tool with a browser UA is a strong bot signal.',
     },
@@ -820,15 +763,6 @@ export function evaluateGet(
       suspicious: ja4AppVsUA(ctx.ja4App, ua),
       weight: 40,
       explanation: 'The JA4 database identifies software from its TLS fingerprint. If this identification does not match the declared User-Agent (JA4 = Python but UA = Chrome, JA4 = Chrome but UA = Firefox), there is forgery.\n\nThis is one of the hardest signals to bypass: changing the UA does not modify the underlying TLS stack.',
-    },
-    {
-      id: 'ja4_tls_version',
-      label: 'Version TLS vs UA',
-      layer: 'tls',
-      value: ctx.ja4 ? `TLS 1.${parseJA4PartA(ctx.ja4)?.version === '13' ? 3 : parseJA4PartA(ctx.ja4)?.version === '12' ? 2 : '?'}` : 'N/A',
-      suspicious: ja4Anom.lowVersion,
-      weight: 15,
-      explanation: 'TLS 1.3 has been mandatory since Chrome 84 (2020) and Firefox 74 (2020).\n\nA client claiming to be a modern browser but only using TLS 1.2 is using a third-party TLS library: Python-requests, curl, pre-JDK11 Java, or an embedded library.',
     },
     {
       id: 'h2_settings_vs_ua',
@@ -866,6 +800,25 @@ export function evaluateGet(
       suspicious: ua !== '' && !isBotUA(ua) && !isLikelyBrowserUA(ua),
       weight: 40,
       explanation: 'User-Agent present but matches neither a known browser (Mozilla/5.0 + Chrome/Firefox/Safari/Edge structure) nor a tool in the blacklist.\n\nTypical of a custom HTTP client or a bot that modified its UA without adopting a consistent browser profile.',
+    },
+
+    {
+      id: 'headless_name',
+      label: 'Headless browser name',
+      layer: 'automation',
+      value: headlessName ? 'Detected' : 'Not detected',
+      suspicious: headlessName,
+      weight: 60,
+      explanation: 'Headless Chrome announces itself as "HeadlessChrome" in the User-Agent or in the Client Hints, unless the tool changes it.',
+    },
+    {
+      id: 'js_challenge',
+      label: 'JavaScript challenge',
+      layer: 'automation',
+      value: ctx.jsState,
+      suspicious: ctx.jsState !== 'passed',
+      weight: ctx.jsState === 'failed' ? 50 : 25,
+      explanation: 'The server sends a signed token and the browser must solve a small SHA-256 calculation, which takes a fraction of a second.\n\nEach token works once and expires after 5 minutes. It is "pending" for 5 seconds after the first visit, then "failed". Opening the home page solves it, even later.',
     },
 
     // ── Behavior layer (headers only) ────────────────────────────────────────
@@ -906,7 +859,9 @@ export function evaluateGet(
   const score        = Math.round(headersScore + Math.min(30, ctx.redisScore))
 
   const verdict: AnalysisResult['verdict'] =
-    score >= 60 ? 'bot' : score >= 25 ? 'suspect' : 'human'
+    score >= 60 ? 'bot'
+    : ctx.jsState !== 'passed' ? ctx.jsState
+    : score >= 25 ? 'suspect' : 'human'
 
   return {
     sessionId,

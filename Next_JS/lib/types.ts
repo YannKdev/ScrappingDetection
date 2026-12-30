@@ -36,16 +36,28 @@ export interface MouseStats {
 
 export interface HeadlessInfo {
   speechVoices: number          // -1 = API absent, 0 = headless (no voices), N = voice count
-  mediaDeviceCount: number      // -1 = API absent/error, 0 = headless (no devices), N = device count
   patchedFunctions: string[]    // native functions replaced by CDP (non-[native code])
   stackTraceArtifacts: string[] // automation source URLs in stack traces (pptr://, __puppeteer..., etc.)
+  uaBrands: string              // navigator.userAgentData brands, '' when the API is absent
+  emptyVersions: boolean | null // true = Chromium returns an empty version list, null = API absent
+  iframeTampered: boolean | null    // contentWindow replaced on a new iframe
+  scrollbarWidth: number        // in pixels, -1 = not measured
+  canvasNoise: boolean | null   // a plain square is not read back with its own color
+}
+
+// ---------- JavaScript challenge ----------
+
+export interface Challenge {
+  token: string       // nonce.issuedAt.difficulty.signature
+  difficulty: number  // number of leading zero bits expected in the hash
+}
+
+export interface ChallengeAnswer {
+  token: string
+  solution: string
 }
 
 export interface FingerprintPayload {
-  // From Web Worker (heavy)
-  canvasHash: string
-  audioHash: string
-  // From main thread (light)
   webglVendor: string
   webglRenderer: string
   navigatorInfo: NavigatorInfo
@@ -53,7 +65,6 @@ export interface FingerprintPayload {
   timezone: string
   mouse: MouseStats
   timeToClickMs: number     // time from page load to button click
-  honeypot: string          // must always be empty for real users
   untrustedClick: number    // -1=no click observed, 0=all clicks trusted, 1=isTrusted=false detected
   headless: HeadlessInfo
 }
@@ -78,7 +89,7 @@ export interface Signal {
 export interface AnalysisResult {
   sessionId: string
   score: number             // 0–100
-  verdict: 'human' | 'suspect' | 'bot'
+  verdict: 'human' | 'suspect' | 'bot' | 'pending' | 'failed' // pending, failed: JavaScript challenge not solved (no-JS pages)
   signals: Signal[]
   // Raw TLS data (injected by Go proxy as headers)
   ja4: string

@@ -67,20 +67,23 @@ Tests performed on a legitimate machine (Windows PC). When running these tools o
 
 | Groupe | Signal | Score |
 | --- | --- | --- |
-| TLS | Known threat in JA4 database | +90 |
 | TLS | Known lib/tool in JA4 database | +35 |
 | TLS | JA4 database ≠ User-Agent | +40 |
 | TLS coherence | GREASE + Firefox UA | +70 |
-| TLS coherence | FFDHE missing + Firefox UA ≥76 | +50 |
-| TLS coherence | FFDHE present + Chrome UA | +60 |
-| TLS coherence | No PQ group + Chrome UA ≥130 | +45 |
-| JS | navigator.webdriver | +40 |
+| JS | navigator.webdriver | +60 |
+| JS | JavaScript challenge not solved | +60 |
 | JS | Selenium / Playwright / Puppeteer globals | +50 |
 | JS | Virtual WebGL renderer | +25 |
-| Headless | Empty speechSynthesis | +30 |
+| JS | GPU name impossible on Windows | +50 |
+| JS | Altered canvas | +5 |
+| Headless | "Headless" in the browser name | +60 |
+| Headless | Empty version list | +50 |
+| Headless | Modified iframe | +45 |
+| Headless | Default 800x600 screen | +30 |
+| Headless | No scrollbar on Windows | +20 |
+| Headless | Empty speechSynthesis | +30 (+5 on Firefox) |
 | Headless | Patched native functions | +45 |
 | Headless | CDP / extension stack trace | +60 |
-| Behavior | Honeypot filled | +100 |
 | Behavior | Synthetic click | +60 |
 | Behavior | No mouse movement | +20 |
 
@@ -97,6 +100,9 @@ Rough score to get a general idea.
 | 0 – 24 | ✅ human |
 | 25 – 59 | ⚠️ suspect |
 | ≥ 60 | ❌ bot |
+
+On the no-JS pages, a visitor who has not solved the JavaScript challenge is never "human":
+`pending` (+25) for 5 seconds after the first visit, then `failed` (+50). Solving it later corrects the verdict.
 
 ---
 

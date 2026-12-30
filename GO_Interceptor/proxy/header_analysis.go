@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	tlsi "scrappingdetection/go-interceptor/tls"
 )
@@ -516,8 +515,8 @@ func scorePresence(r *http.Request, bi BrowserInfo) (int64, string) {
 // 4. Header order check (brand-aware thresholds)
 // -----------------------------------------------------------------------
 
-// checkHeaderOrder selects the profile family, waits up to 15 ms for HTTP/2
-// header order to arrive, then computes the Kendall tau distance.
+// checkHeaderOrder selects the profile family, then computes the Kendall tau
+// distance between the HTTP/2 header order and the canonical one.
 // The score threshold is adjusted per brand (e.g. Brave is more permissive).
 func checkHeaderOrder(r *http.Request, fp *tlsi.ConnectionFingerprint, bi BrowserInfo) (int64, string, float64) {
 	if fp == nil {
@@ -529,15 +528,9 @@ func checkHeaderOrder(r *http.Request, fp *tlsi.ConnectionFingerprint, bi Browse
 		return 0, "webview", -1
 	}
 
-	// Wait for header order to be ready (populated by the H2SniffConn goroutine).
-	select {
-	case <-fp.HeaderOrderReady():
-	case <-time.After(15 * time.Millisecond):
-	}
-
 	observed := fp.HeaderOrder
 	if len(observed) == 0 {
-		// HTTP/1.1, or H2 capture timed out.
+		// HTTP/1.1.
 		return 0, "unknown", -1
 	}
 

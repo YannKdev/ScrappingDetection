@@ -4,7 +4,7 @@ import { Suspense, useEffect, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import type { AnalysisResult, Signal } from '@/lib/types'
 import type { FingerprintPayload } from '@/lib/types'
-import { analyzeFingerprint } from '../actions'
+import { challengeAndAnalyze } from '@/lib/solve'
 import { computeMouseStats } from '@/lib/collect'
 import { memStore } from '@/lib/mem-store'
 
@@ -143,7 +143,7 @@ function ResultsContent() {
       payload.mouse = computeMouseStats(mousePositions.current)
       payload.timeToClickMs = Date.now() - pageLoadTime.current
       payload.untrustedClick = e.isTrusted ? 0 : 1
-      const analysis = await analyzeFingerprint(payload)
+      const analysis = await challengeAndAnalyze(payload)
       const analysisStr = JSON.stringify(analysis)
       memStore.setAnalysis(analysisStr)
       try { sessionStorage.setItem('analysis', analysisStr) } catch { /* blocked */ }
@@ -207,6 +207,10 @@ function ResultsContent() {
                 desc: 'Some ambiguous signals — monitoring recommended.' },
     bot:     { label: 'Bot',     badgeCls: 'bg-danger',  borderCls: 'border-danger',  textCls: 'text-danger',
                 desc: 'Strong signals of automated behavior detected.' },
+    pending: { label: 'Pending', badgeCls: 'bg-secondary', borderCls: 'border-secondary', textCls: 'text-secondary',
+                desc: 'JavaScript challenge not solved yet.' },
+    failed:  { label: 'Failed',  badgeCls: 'bg-warning', borderCls: 'border-warning', textCls: 'text-warning',
+                desc: 'JavaScript challenge not solved in time.' },
   }[verdict]
 
   const parsedUA  = parseUA(userAgent)
@@ -392,13 +396,13 @@ function ResultsContent() {
           </div>
           <p className="text-muted small mb-3">
             Analysis based solely on HTTP headers and TLS fingerprint.
-            No JS signals available (canvas, audio, mouse, honeypot).
+            No JS signals available (automation, headless, WebGL, mouse).
           </p>
           <ul className="list-unstyled font-monospace small text-muted mb-3">
             <li><span className="text-success me-2">+</span> JA4 TLS fingerprint</li>
             <li><span className="text-success me-2">+</span> User-Agent, Accept-Language, Accept-Encoding</li>
             <li><span className="text-success me-2">+</span> Redis score (session history)</li>
-            <li><span className="text-secondary me-2">−</span> Canvas, Audio, WebGL, mouse, honeypot</li>
+            <li><span className="text-secondary me-2">−</span> Automation, headless, WebGL, mouse</li>
           </ul>
           <a
             href="/results_no_js"

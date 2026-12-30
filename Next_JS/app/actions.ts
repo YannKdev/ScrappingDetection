@@ -6,9 +6,20 @@
 import { headers, cookies } from 'next/headers'
 import { getSession, verifySessionCookie } from '@/lib/redis'
 import { evaluate } from '@/lib/score'
-import type { FingerprintPayload, AnalysisResult } from '@/lib/types'
+import { createChallenge, checkChallenge, markSessionVerified } from '@/lib/challenge'
+import type { FingerprintPayload, AnalysisResult, Challenge, ChallengeAnswer } from '@/lib/types'
 
-export async function analyzeFingerprint(payload: FingerprintPayload): Promise<AnalysisResult> {
+// Step 1: the browser asks for a challenge. null = no secret configured (local dev).
+export async function requestChallenge(): Promise<Challenge | null> {
+  const secret = process.env.SESSION_SECRET ?? ''
+  return secret ? createChallenge(secret) : null
+}
+
+// Step 2: the browser sends its fingerprint with the answer.
+export async function analyzeFingerprint(
+  payload: FingerprintPayload,
+  answer: ChallengeAnswer | null,
+): Promise<AnalysisResult> {
   const headersList = await headers()
 
   // ── Headers injected by the Go proxy ─────────────────────────────────────
@@ -24,15 +35,19 @@ export async function analyzeFingerprint(payload: FingerprintPayload): Promise<A
   const cookieSessionId = secret ? verifySessionCookie(cookieValue, secret) : null
   const sessionId   = proxySessionId || cookieSessionId || 'no-session'
 
-  // ── Redis: TLS change + cumulative score ─────────────────────────────────
-  let tlsChanged = false
+  // ── Redis: cumulative score ─────────────────────────────────
   let redisScore = 0
   if (sessionId !== 'no-session') {
     const session = await getSession(sessionId)
     if (session) {
-      tlsChanged = session.tls_changed === 'true' || session.tls_changed === '1'
       redisScore = parseInt(session.score ?? '0', 10) || 0
     }
+  }
+
+  // ── JavaScript challenge ───────────────────────────────────────────────────
+  const challenge = secret ? await checkChallenge(answer, secret) : null
+  if (challenge === 'passed' && sessionId !== 'no-session') {
+    await markSessionVerified(sessionId)
   }
 
   const httpUserAgent    = headersList.get('user-agent') ?? ''
@@ -40,7 +55,6 @@ export async function analyzeFingerprint(payload: FingerprintPayload): Promise<A
   const ja4AppL1         = headersList.get('x-ja4-app-l1') ?? ''
   const ja4AppL2         = headersList.get('x-ja4-app-l2') ?? ''
   const ja4AppL3         = headersList.get('x-ja4-app-l3') ?? ''
-  const ja4IsThreat      = headersList.get('x-ja4-is-threat') === 'true'
   const headerProfile    = headersList.get('x-header-profile') ?? ''
   const secChUaRaw       = headersList.get('x-sec-ch-ua-raw') ?? ''
   const secChUaPlatform  = headersList.get('x-sec-ch-ua-platform') ?? ''
@@ -49,7 +63,7 @@ export async function analyzeFingerprint(payload: FingerprintPayload): Promise<A
 
   return evaluate(
     payload,
-    { ja4, http2, tlsChanged, redisScore, httpUserAgent, ja4App, ja4AppL1, ja4AppL2, ja4AppL3, ja4IsThreat, headerProfile, secChUaRaw, secChUaPlatform, secChUaMobile, tlsFingerprint },
+    { ja4, http2, redisScore, httpUserAgent, ja4App, ja4AppL1, ja4AppL2, ja4AppL3, headerProfile, secChUaRaw, secChUaPlatform, secChUaMobile, tlsFingerprint, challenge },
     sessionId,
     clientIp,
   )

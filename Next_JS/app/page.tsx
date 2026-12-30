@@ -1,22 +1,19 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   collectNavigator,
   collectScreen,
   collectWebGL,
-  collectAudio,
   collectHeadlessSignals,
 } from '@/lib/collect'
 import type { FingerprintPayload } from '@/lib/types'
-import type { WorkerResponse } from '@/workers/fingerprint.worker'
-import { analyzeFingerprint } from './actions'
+import { challengeAndAnalyze } from '@/lib/solve'
 import { memStore } from '@/lib/mem-store'
 
 export default function HomePage() {
   const router = useRouter()
-  const honeypotRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     // Track isTrusted on any click during the challenge window
@@ -33,19 +30,13 @@ export default function HomePage() {
 
     async function runChallenge() {
       try {
-        const [workerResult, audioHash, headless] = await Promise.all([
-          runWorker(),
-          collectAudio(),
-          collectHeadlessSignals(),
-        ])
+        const headless   = await collectHeadlessSignals()
 
         const navInfo    = collectNavigator()
         const screenInfo = collectScreen()
         const webgl      = collectWebGL()
 
         const payload: FingerprintPayload = {
-          canvasHash:    workerResult.canvasHash,
-          audioHash,
           webglVendor:   webgl.vendor,
           webglRenderer: webgl.renderer,
           navigatorInfo: navInfo,
@@ -55,12 +46,11 @@ export default function HomePage() {
           // avoids triggering mouse_moves/mouse_trajectory/click_delay
           mouse:         { moveCount: -1, avgVelocity: 0, maxVelocity: 0, straightLineRatio: -1 },
           timeToClickMs: 0,
-          honeypot:      honeypotRef.current?.value ?? '',
           untrustedClick,
           headless,
         }
 
-        const analysis    = await analyzeFingerprint(payload)
+        const analysis    = await challengeAndAnalyze(payload)
         const analysisStr = JSON.stringify(analysis)
         const payloadStr  = JSON.stringify(payload)
 
@@ -84,17 +74,6 @@ export default function HomePage() {
 
   return (
     <main className="chargement" style={{ minHeight: '100vh', alignItems: 'center' }}>
-      {/* Honeypot — invisible to real users, automatically filled by bots */}
-      <input
-        ref={honeypotRef}
-        name="website"
-        type="text"
-        tabIndex={-1}
-        aria-hidden="true"
-        autoComplete="off"
-        style={{ position: 'absolute', left: '-9999px', opacity: 0, height: 0 }}
-      />
-
       <div className="text-center">
         <div className="spinner-border text-primary mb-3" role="status">
           <span className="visually-hidden">Loading...</span>
@@ -103,24 +82,4 @@ export default function HomePage() {
       </div>
     </main>
   )
-}
-
-// ── Web Worker helper ──────────────────────────────────────────────────────────
-
-function runWorker(): Promise<{ canvasHash: string }> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(
-      new URL('../workers/fingerprint.worker.ts', import.meta.url),
-    )
-    worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
-      worker.terminate()
-      if (e.data.type === 'result') {
-        resolve({ canvasHash: e.data.canvasHash })
-      } else {
-        reject(new Error(e.data.message))
-      }
-    }
-    worker.onerror = (e) => { worker.terminate(); reject(e) }
-    worker.postMessage({ type: 'start' })
-  })
 }

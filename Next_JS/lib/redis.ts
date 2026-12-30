@@ -34,6 +34,7 @@ export interface RedisSession {
   request_count?: string
   score?: string
   tls_changed?: string
+  js_verified?: string   // '1' once the JavaScript challenge is solved (written by challenge.ts)
 }
 
 export async function getSession(uuid: string): Promise<RedisSession | null> {
@@ -42,6 +43,20 @@ export async function getSession(uuid: string): Promise<RedisSession | null> {
   const data = await redis.hgetall(`session:${uuid}`)
   if (!data || Object.keys(data).length === 0) return null
   return data as RedisSession
+}
+
+// ── JavaScript challenge state (used by the no-JS pages) ───────────────────
+
+export type JsState = 'passed' | 'pending' | 'failed'
+
+const JS_DELAY_SEC = 5
+
+// Not final: a slow visitor who solves the challenge later becomes 'passed'.
+export function getJsState(session: RedisSession | null): JsState {
+  if (session?.js_verified === '1') return 'passed'
+  const firstSeen = Number(session?.first_seen)
+  if (!firstSeen) return 'pending'
+  return Date.now() / 1000 - firstSeen >= JS_DELAY_SEC ? 'failed' : 'pending'
 }
 
 // ── Cookie verification (mirrors session/session.go) ───────────────────────

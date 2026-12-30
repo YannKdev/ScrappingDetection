@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { cookies, headers } from 'next/headers'
-import { getSession, verifySessionCookie } from '@/lib/redis'
+import { getJsState, getSession, verifySessionCookie, type JsState } from '@/lib/redis'
 import { evaluateGet } from '@/lib/score'
 
 // ── GET /api/verify ──────────────────────────────────────────────────────────
@@ -23,13 +23,13 @@ export async function GET(req: NextRequest) {
   const cookieSessionId = secret ? verifySessionCookie(cookieValue, secret) : null
   const sessionId      = proxySessionId || cookieSessionId || 'no-session'
 
-  let tlsChanged = false
   let redisScore = 0
+  let jsState: JsState = 'pending'
   if (sessionId !== 'no-session') {
     const session = await getSession(sessionId)
     if (session) {
-      tlsChanged = session.tls_changed === 'true' || session.tls_changed === '1'
       redisScore = parseInt(session.score ?? '0', 10) || 0
+      jsState = getJsState(session)
     }
   }
 
@@ -37,7 +37,6 @@ export async function GET(req: NextRequest) {
   const ja4AppL1        = headersList.get('x-ja4-app-l1') ?? ''
   const ja4AppL2        = headersList.get('x-ja4-app-l2') ?? ''
   const ja4AppL3        = headersList.get('x-ja4-app-l3') ?? ''
-  const ja4IsThreat     = headersList.get('x-ja4-is-threat') === 'true'
   const headerProfile   = headersList.get('x-header-profile') ?? ''
   const secChUaRaw      = headersList.get('x-sec-ch-ua-raw') ?? ''
   const secChUaPlatform = headersList.get('x-sec-ch-ua-platform') ?? ''
@@ -45,7 +44,7 @@ export async function GET(req: NextRequest) {
   const tlsFingerprint  = headersList.get('x-tls-fingerprint') ?? ''
 
   const result = evaluateGet(
-    { ja4, http2, tlsChanged, redisScore, userAgent, acceptLanguage, acceptEncoding, ja4App, ja4AppL1, ja4AppL2, ja4AppL3, ja4IsThreat, headerProfile, secChUaRaw, secChUaPlatform, secChUaMobile, tlsFingerprint },
+    { ja4, http2, redisScore, userAgent, acceptLanguage, acceptEncoding, ja4App, ja4AppL1, ja4AppL2, ja4AppL3, headerProfile, secChUaRaw, secChUaPlatform, secChUaMobile, tlsFingerprint, jsState },
     sessionId,
     clientIp,
   )

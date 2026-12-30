@@ -99,8 +99,10 @@ func LookupJA4(ja4 string) *JA4DBEntry {
 // making it a reliable fallback when the exact JA4 is not in the database.
 var partBFamilies = map[string]string{
 	// Chromium-based (Chrome, Edge ≥88, Brave, Opera): cipher set stable since Chrome 72.
-	"8daaf6152771": "Chromium",
-	// Firefox: cipher set stable from Firefox 84 to 148+.
+	// Recent Firefox versions (seen with 162) offer the same set, so this hash alone
+	// cannot tell them apart; GREASE and HTTP/2 SETTINGS do.
+	"8daaf6152771": "Chromium/Firefox",
+	// Firefox: cipher set used from Firefox 84 to 148+.
 	"5b57614c22b0": "Firefox",
 	"95e1cefdbe28": "Firefox",
 	// Safari (macOS/iOS): distinct cipher set.
